@@ -5,10 +5,12 @@ import json
 import os
 import re
 import subprocess
+import time
 import wave
 
 import edge_tts
 import requests
+from gtts import gTTS
 
 SCRIPT_FILE = "output/script.json"
 AUDIO_DIR = "output/audio"
@@ -20,12 +22,8 @@ PREVIEW_AUDIO_FILE = "output/preview_45s.mp3"
 SRT_FILE = "output/subtitles.srt"
 ASS_FILE = "output/subtitles.ass"
 
-# Voice settings
-TRY_GEMINI_TTS = True
-GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 GEMINI_VOICE_NAME = "Charon"
-EDGE_VOICE_NAME = "hi-IN-MadhurNeural"
-EDGE_RATE = "+3%"
+EDGE_VOICES = ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural", "en-IN-PrabhatNeural"]
 
 
 def run_cmd(cmd: list) -> str:
@@ -45,16 +43,37 @@ def get_audio_duration(file_path: str) -> float:
     return float(out)
 
 
-def generate_gemini_tts_clip(text: str, out_mp3: str) -> bool:
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return False
+def discover_gemini_tts_models(api_key: str) -> list:
+    candidates = [
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.8-flash-tts",
+        "gemini-3.1-flash-tts",
+    ]
+    try:
+        r = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            timeout=20,
+        )
+        if r.status_code == 200:
+            found = []
+            for m in r.json().get("models", []):
+                name = m.get("name", "").replace("models/", "")
+                if "tts" in name.lower():
+                    found.append(name)
+            if found:
+                print(f"[Gemini TTS Models Found] {found}")
+                return found
+    except Exception as exc:
+        print(f"[Model Discover Warn] {exc}")
+    return candidates
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent?key={api_key}"
+
+def generate_gemini_tts_clip(text: str, out_mp3: str, model_name: str, api_key: str) -> bool:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     payload = {
         "contents": [{
             "parts": [{
-                "text": f"Speak this in a clear, engaging Hindi/Hinglish YouTube documentary narrator tone:\n\n{text}"
+                "text": f"Speak this naturally in a crisp Hindi/Hinglish YouTube documentary narrator voice:\n\n{text}"
             }]
         }],
         "generationConfig": {
@@ -67,42 +86,92 @@ def generate_gemini_tts_clip(text: str, out_mp3: str) -> bool:
         },
     }
 
-    try:
-        resp = requests.post(url, json=payload, timeout=60)
-        if resp.status_code != 200:
-            print(f"[Gemini TTS Skip] HTTP {resp.status_code}: {resp.text[:160]}")
+    for retry in range(2):
+        try:
+            resp = requests.post(url, json=payload, timeout=75)
+            if resp.status_code == 200:
+                data = resp.json()
+                part = data["candidates"][0]["content"]["parts"][0]
+                inline = part.get("inlineData", {})
+                b64_audio = inline.get("data")
+                if not b64_audio:
+                    return False
+
+                raw_pcm = base64.b64decode(b64_audio)
+                tmp_wav = out_mp3.replace(".mp3", ".wav")
+                with wave.open(tmp_wav, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(24000)
+                    wf.writeframes(raw_pcm)
+
+                run_cmd(["ffmpeg", "-y", "-i", tmp_wav, "-c:a", "libmp3lame", "-b:a", "192k", out_mp3])
+                os.remove(tmp_wav)
+                return True
+
+            if resp.status_code == 429 and retry == 0:
+                print("[Gemini TTS 429] Waiting 12s...")
+                time.sleep(12)
+                continue
+
+            print(f"[Gemini TTS Fail] {model_name} -> HTTP {resp.status_code}: {resp.text[:160]}")
             return False
-
-        data = resp.json()
-        part = data["candidates"][0]["content"]["parts"][0]
-        inline = part.get("inlineData", {})
-        b64_audio = inline.get("data")
-        if not b64_audio:
+        except Exception as exc:
+            print(f"[Gemini TTS Error] {exc}")
             return False
-
-        raw_pcm = base64.b64decode(b64_audio)
-        tmp_wav = out_mp3.replace(".mp3", ".wav")
-        with wave.open(tmp_wav, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(24000)
-            wf.writeframes(raw_pcm)
-
-        run_cmd(["ffmpeg", "-y", "-i", tmp_wav, "-c:a", "libmp3lame", "-b:a", "192k", out_mp3])
-        os.remove(tmp_wav)
-        return True
-    except Exception as exc:
-        print(f"[Gemini TTS Error] {exc}")
-        return False
+    return False
 
 
-async def generate_edge_tts_clip(text: str, out_mp3: str) -> None:
-    communicate = edge_tts.Communicate(text, voice=EDGE_VOICE_NAME, rate=EDGE_RATE)
-    await communicate.save(out_mp3)
+async def try_edge_tts_all_scenes(scenes: list) -> tuple:
+    for voice in EDGE_VOICES:
+        print(f"[Edge-TTS] Trying voice: {voice}")
+        files = []
+        ok = True
+        for i, scene in enumerate(scenes, start=1):
+            out_path = f"{AUDIO_DIR}/scene_{i:02d}.mp3"
+            scene_ok = False
+            for attempt in range(2):
+                try:
+                    comm = edge_tts.Communicate(scene["narration"], voice=voice, rate="+3%")
+                    await comm.save(out_path)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+                        scene_ok = True
+                        break
+                except Exception as exc:
+                    print(f"[Edge-TTS Retry {attempt+1}] Scene {i} ({voice}): {exc}")
+                    await asyncio.sleep(2)
+            if not scene_ok:
+                ok = False
+                break
+            files.append(out_path)
+        if ok:
+            return files, f"Edge-TTS ({voice})"
+    return [], ""
+
+
+def generate_gtts_all_scenes(scenes: list) -> tuple:
+    print("[gTTS Fallback] Generating Hindi studio-polished narration for all scenes...")
+    files = []
+    for i, scene in enumerate(scenes, start=1):
+        raw_mp3 = f"{AUDIO_DIR}/scene_{i:02d}_raw.mp3"
+        out_path = f"{AUDIO_DIR}/scene_{i:02d}.mp3"
+        tts = gTTS(text=scene["narration"], lang="hi", tld="co.in", slow=False)
+        tts.save(raw_mp3)
+        # Crisp documentary pacing + slight EQ polish
+        run_cmd([
+            "ffmpeg", "-y", "-i", raw_mp3,
+            "-af", "atempo=1.10,equalizer=f=180:t=q:w=1:g=2.5,equalizer=f=3500:t=q:w=1:g=2",
+            "-c:a", "libmp3lame", "-b:a", "192k", out_path,
+        ])
+        os.remove(raw_mp3)
+        files.append(out_path)
+    return files, "gTTS Hindi (Studio Polished)"
 
 
 def format_srt_time(seconds: float) -> str:
     ms = int(round((seconds - int(seconds)) * 1000))
+    if ms >= 1000:
+        ms = 999
     total_sec = int(seconds)
     h = total_sec // 3600
     m = (total_sec % 3600) // 60
@@ -121,7 +190,7 @@ def format_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def split_caption_chunks(text: str, max_words: int = 7) -> list:
+def split_caption_chunks(text: str, max_words: int = 6) -> list:
     words = re.findall(r"\S+", text.strip())
     chunks = []
     for i in range(0, len(words), max_words):
@@ -176,7 +245,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def generate_copyright_free_bgm(duration_sec: float) -> None:
-    # Subtle warm dark documentary ambient pad (100% copyright-free)
     expr = (
         "0.18*sin(2*PI*110*t) + 0.12*sin(2*PI*164.81*t) + "
         "0.08*sin(2*PI*220*t) + 0.05*sin(2*PI*261.63*t)*(0.5+0.5*sin(2*PI*0.12*t))"
@@ -249,32 +317,35 @@ async def main_async():
     if not scenes:
         raise RuntimeError("script.json me scenes nahi mile!")
 
-    use_gemini = TRY_GEMINI_TTS
-    engine_used = f"Gemini ({GEMINI_VOICE_NAME})" if use_gemini else f"Edge-TTS ({EDGE_VOICE_NAME})"
     scene_files = []
+    engine_used = ""
 
-    # Try Gemini first; if any scene fails, regenerate cleanly with Edge-TTS so voice stays 100% consistent
-    if use_gemini:
-        all_ok = True
-        for i, scene in enumerate(scenes, start=1):
-            out_path = f"{AUDIO_DIR}/scene_{i:02d}.mp3"
-            print(f"[Gemini TTS] Scene {i}/{len(scenes)}...")
-            if not generate_gemini_tts_clip(scene["narration"], out_path):
-                all_ok = False
+    # Layer 1: Gemini TTS (auto-discovered active TTS model)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key:
+        for tts_model in discover_gemini_tts_models(api_key):
+            print(f"[Layer 1] Trying Gemini TTS: {tts_model}")
+            temp_files = []
+            ok = True
+            for i, scene in enumerate(scenes, start=1):
+                out_path = f"{AUDIO_DIR}/scene_{i:02d}.mp3"
+                if not generate_gemini_tts_clip(scene["narration"], out_path, tts_model, api_key):
+                    ok = False
+                    break
+                temp_files.append(out_path)
+                time.sleep(2.5)
+            if ok:
+                scene_files = temp_files
+                engine_used = f"Gemini TTS ({tts_model} / {GEMINI_VOICE_NAME})"
                 break
-            scene_files.append(out_path)
-        if not all_ok:
-            print("[Fallback] Gemini TTS free limit/error — switching full video to Edge-TTS for consistent voice...")
-            use_gemini = False
-            scene_files = []
 
-    if not use_gemini:
-        engine_used = f"Edge-TTS ({EDGE_VOICE_NAME})"
-        for i, scene in enumerate(scenes, start=1):
-            out_path = f"{AUDIO_DIR}/scene_{i:02d}.mp3"
-            print(f"[Edge-TTS] Scene {i}/{len(scenes)}...")
-            await generate_edge_tts_clip(scene["narration"], out_path)
-            scene_files.append(out_path)
+    # Layer 2: Edge-TTS (multiple voices + retry)
+    if not scene_files:
+        scene_files, engine_used = await try_edge_tts_all_scenes(scenes)
+
+    # Layer 3: Guaranteed gTTS Hindi + FFmpeg Studio Polish
+    if not scene_files:
+        scene_files, engine_used = generate_gtts_all_scenes(scenes)
 
     # Measure exact durations & build concat list
     concat_txt = f"{AUDIO_DIR}/concat.txt"
@@ -304,7 +375,7 @@ async def main_async():
     ])
 
     total_duration = get_audio_duration(FINAL_VOICE_FILE)
-    print(f"Total audio duration: {total_duration:.1f}s")
+    print(f"Total audio duration: {total_duration:.1f}s | Engine: {engine_used}")
 
     print("Generating subtitles (.srt + .ass)...")
     build_subtitles(manifest_scenes)
@@ -331,3 +402,4 @@ async def main_async():
 
 if __name__ == "__main__":
     asyncio.run(main_async())
+        
