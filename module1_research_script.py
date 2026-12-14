@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import time
 import urllib.parse
 from datetime import datetime, timezone
 
@@ -10,7 +11,7 @@ import requests
 import trafilatura
 from bs4 import BeautifulSoup
 
-# --- CONFIG (Yahan se niche kabhi bhi badal sakte ho) ---
+# --- CONFIG ---
 NICHE = "Business, Tech, AI & Startup Case Studies (India + Global)"
 LANGUAGE = "Hinglish (Conversational Hindi in Roman script, documentary tone)"
 HISTORY_FILE = "data/history.json"
@@ -23,40 +24,93 @@ RSS_FEEDS = [
     ("The Verge", "https://www.theverge.com/rss/index.xml"),
 ]
 
-GEMINI_MODELS = [
+PREFERRED_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
 ]
 
 
+def discover_fallback_models(api_key: str) -> list:
+    try:
+        r = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return []
+        models = []
+        for m in r.json().get("models", []):
+            name = m.get("name", "").replace("models/", "")
+            methods = m.get("supportedGenerationMethods", [])
+            if "generateContent" in methods and "flash" in name.lower() and "tts" not in name.lower() and "image" not in name.lower():
+                if name not in PREFERRED_MODELS:
+                    models.append(name)
+        return models[:4]
+    except Exception:
+        return []
+
+
+def extract_json_object(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
 def call_gemini(prompt: str, expect_json: bool = False) -> str:
-    api_key = os.environ["GEMINI_API_KEY"].strip()
-    last_error = None
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY secret khali ya missing hai! GitHub Secrets check karo.")
 
-    for model in GEMINI_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.7},
-        }
-        if expect_json:
-            payload["generationConfig"]["responseMimeType"] = "application/json"
+    models_to_try = list(PREFERRED_MODELS)
+    errors = []
 
-        try:
-            resp = requests.post(url, json=payload, timeout=90)
-            if resp.status_code == 200:
-                data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
-                print(f"[Gemini OK] Model used: {model}")
-                return text.strip()
-            last_error = f"{model} -> HTTP {resp.status_code}: {resp.text[:250]}"
-            print(f"[Gemini Retry] {last_error}")
-        except Exception as exc:
-            last_error = f"{model} -> {exc}"
-            print(f"[Gemini Retry] {last_error}")
+    for attempt_round in range(2):
+        if attempt_round == 1:
+            models_to_try = discover_fallback_models(api_key)
+            if not models_to_try:
+                break
 
-    raise RuntimeError(f"Sabhi Gemini models fail ho gaye: {last_error}")
+        for model in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.7},
+            }
+            if expect_json:
+                payload["generationConfig"]["responseMimeType"] = "application/json"
+
+            for retry in range(2):
+                try:
+                    resp = requests.post(url, json=payload, timeout=90)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        text = data["candidates"][0]["content"]["parts"][0]["text"]
+                        print(f"[Gemini OK] Model used: {model}")
+                        return text.strip()
+                    if resp.status_code == 429 and retry == 0:
+                        print(f"[Gemini 429] {model} rate limit — 10s wait...")
+                        time.sleep(10)
+                        continue
+                    err_msg = f"{model} -> HTTP {resp.status_code}: {resp.text[:220]}"
+                    print(f"[Gemini Fail] {err_msg}")
+                    errors.append(err_msg)
+                    break
+                except Exception as exc:
+                    err_msg = f"{model} -> {exc}"
+                    print(f"[Gemini Fail] {err_msg}")
+                    errors.append(err_msg)
+                    break
+
+    raise RuntimeError("Sabhi Gemini models fail ho gaye:\n" + "\n".join(errors))
 
 
 def load_history() -> list:
@@ -164,15 +218,15 @@ Candidate stories:
 
 Return ONLY valid JSON with these exact keys:
 {{
-  "story_index": <integer index from list>,
-  "topic": "<clear topic title>",
-  "search_query": "<3-5 word clean search query to find more articles on this exact story>",
-  "viral_angle": "<sharp documentary angle / mystery / business lesson>"
+  "story_index": 0,
+  "topic": "clear topic title",
+  "search_query": "3-5 word clean search query to find more articles on this exact story",
+  "viral_angle": "sharp documentary angle / mystery / business lesson"
 }}
 """
     pick_raw = call_gemini(pick_prompt, expect_json=True)
-    pick = json.loads(pick_raw)
-    idx = int(pick["story_index"])
+    pick = extract_json_object(pick_raw)
+    idx = int(pick.get("story_index", 0))
     chosen = stories[idx] if 0 <= idx < len(stories) else stories[0]
 
     primary_text = scrape_article_text(chosen["url"], max_chars=2800) or chosen["summary"]
@@ -212,33 +266,33 @@ STRICT RULES:
 1. 0:00-0:15 HOOK: Start with a shocking fact, tension, or mystery. NEVER say "Hello dosto", "Aaj hum baat karenge", or "Welcome back".
 2. RETENTION: Include curiosity loops every 60-90 seconds so viewers watch till the end.
 3. ORIGINALITY: Give sharp business/tech analysis and your own perspective. NO copy-paste, NO invented numbers or fake quotes. Every fact must come from the sources.
-4. VISUAL CUES: Split the script into 14-18 short scenes. Each scene must have spoken Hinglish narration plus a specific visual prompt for stock footage / AI image and an optional SFX cue (whoosh, boom, click, none).
+4. VISUAL CUES: Split the script into 14-18 short scenes. Each scene must have spoken Hinglish narration plus a specific visual prompt in English for stock footage / AI image and an sfx cue (whoosh, boom, click, none).
 
 VERIFIED SOURCES:
 {sources_blob}
 
 Return ONLY valid JSON with these exact keys:
 {{
-  "youtube_title": "<High-CTR Hinglish/English title under 68 chars>",
-  "thumbnail_text": "<2-4 punchy words for thumbnail>",
-  "hook_15s": "<exact opening 15-second hook>",
-  "summary_points": ["<point 1>", "<point 2>", "<point 3>"],
+  "youtube_title": "High-CTR Hinglish/English title under 68 chars",
+  "thumbnail_text": "2-4 punchy words for thumbnail",
+  "hook_15s": "exact opening 15-second hook",
+  "summary_points": ["point 1", "point 2", "point 3"],
   "scenes": [
     {{
       "scene_no": 1,
-      "chapter": "<short chapter name>",
-      "narration": "<spoken Hinglish text for this scene>",
-      "visual_prompt": "<exact visual description in English for stock clip or AI image>",
-      "sfx": "whoosh|boom|click|none"
+      "chapter": "short chapter name",
+      "narration": "spoken Hinglish text for this scene",
+      "visual_prompt": "exact visual description in English for stock clip or AI image",
+      "sfx": "whoosh"
     }}
   ],
-  "cta_outro": "<short engaging question for comments>"
+  "cta_outro": "short engaging question for comments"
 }}
 """
     raw = call_gemini(script_prompt, expect_json=True)
-    script_data = json.loads(raw)
+    script_data = extract_json_object(raw)
 
-    full_narration = " ".join(s["narration"] for s in script_data.get("scenes", []))
+    full_narration = " ".join(s.get("narration", "") for s in script_data.get("scenes", []))
     word_count = len(re.findall(r"\w+", full_narration))
     script_data["word_count"] = word_count
     script_data["sources"] = [{"source": s["source"], "url": s["url"]} for s in research["sources"]]
@@ -261,18 +315,20 @@ SCENES SAMPLE: {json.dumps(script_data['scenes'][:4], ensure_ascii=False)}
 
 Return ONLY valid JSON:
 {{
-  "score": <number 1-10>,
-  "passed": <true if score >= 8 else false>,
-  "feedback": "<1-2 crisp Hinglish sentences>"
+  "score": 8,
+  "passed": true,
+  "feedback": "1-2 crisp Hinglish sentences"
 }}
 """
     raw = call_gemini(qa_prompt, expect_json=True)
-    return json.loads(raw)
+    return extract_json_object(raw)
 
 
 def send_telegram_report(research: dict, script_data: dict, qa: dict) -> None:
-    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID secret missing hai!")
 
     sources_text = "\n".join(
         f"• {html.escape(s['source'])}: {html.escape(s['url'])}"
@@ -284,8 +340,8 @@ def send_telegram_report(research: dict, script_data: dict, qa: dict) -> None:
         f"<b>Title:</b> {html.escape(script_data['youtube_title'])}\n"
         f"<b>Thumbnail Text:</b> {html.escape(script_data['thumbnail_text'])}\n"
         f"<b>Words:</b> {script_data['word_count']} words ({len(script_data['scenes'])} scenes)\n"
-        f"<b>QA Score:</b> {qa['score']}/10 ({'PASS ✅' if qa['passed'] else 'NEEDS WORK ⚠️'})\n"
-        f"<b>QA Note:</b> {html.escape(qa['feedback'])}\n\n"
+        f"<b>QA Score:</b> {qa['score']}/10 ({'PASS ✅' if qa.get('passed') else 'NEEDS WORK ⚠️'})\n"
+        f"<b>QA Note:</b> {html.escape(qa.get('feedback', ''))}\n\n"
         f"<b>15s Hook Preview:</b>\n<i>{html.escape(script_data['hook_15s'])}</i>\n\n"
         f"<b>Sources ({len(script_data['sources'])}):</b>\n{sources_text}"
     )
@@ -314,7 +370,6 @@ def main():
     script_data = run_script_agent(research)
     qa = run_quick_qa(script_data)
 
-    # Agar QA fail ho to 1 baar automatic retry
     if not qa.get("passed", False):
         print(f"QA Score {qa.get('score')}/10 — Auto-retrying script...")
         script_data = run_script_agent(research)
@@ -337,4 +392,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-      
