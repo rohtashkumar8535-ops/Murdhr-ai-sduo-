@@ -1,0 +1,56 @@
+name: Module 2 - Script + Voice + BGM Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-module2:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Run Module 1 (Research + Script)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python module1_research_script.py
+
+      - name: Run Module 2 (Voice + Subtitles + BGM)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python module2_voice_audio.py
+
+      - name: Save topic history
+        run: |
+          git config user.name "yt-auto-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/history.json
+          git diff --cached --quiet || git commit -m "Update topic history"
+          git push
+
+      - name: Upload audio & subtitles
+        uses: actions/upload-artifact@v4
+        with:
+          name: module2-audio-output
+          path: |
+            output/script.json
+            output/audio_manifest.json
+            output/final_audio.mp3
+            output/subtitles.srt
+            output/subtitles.ass
+            
