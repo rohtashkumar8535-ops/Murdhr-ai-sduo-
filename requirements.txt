@@ -3,3 +3,4 @@ feedparser
 beautifulsoup4
 trafilatura
 edge-tts
+gTTS
